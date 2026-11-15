@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
+	"math/big"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -42,6 +45,7 @@ type modelField struct {
 	query    bool
 	idOnly   bool
 	dateTime bool
+	numeric  bool
 	many     bool
 }
 
@@ -128,7 +132,10 @@ func validateRegistered(entry registeredModel, s Schema) error {
 // RegisterModel validates a struct prototype against a metadata snapshot.
 // Tags are rukovoditel:"<field ID>", a supported system key, or
 // rukovoditel:"-,raw" for a map[string]json.RawMessage holding unbound keys.
-// Bound values use json.RawMessage, *json.RawMessage, or a read-only string.
+// Bound values use json.RawMessage, *json.RawMessage, or a read-only string;
+// fieldtype_input also supports a read-only *string for nullable text.
+// fieldtype_input_numeric supports read-only int64, *int64, float64, and
+// *float64 for plain decimal values.
 // Supported relation fields may bind a nested model, one ID (string or int64),
 // or a slice of models or IDs. The system parent_item_id and created_by may
 // bind one ID or model. Date fields may bind time.Time or *time.Time.
@@ -219,6 +226,8 @@ func RegisterModel(s Schema, prototype any) (*Model, error) {
 				mf.many = true
 			} else if dateFieldType(meta.Type) && timeFieldType(f.Type) {
 				mf.dateTime = true
+			} else if meta.Type == "fieldtype_input_numeric" && numericFieldType(f.Type) {
+				mf.numeric = true
 			} else if relatedStructType(f.Type) != nil {
 				if !supportedRelationType(meta.Type) {
 					return nil, fmt.Errorf("schema: field %s nested model requires a supported relation field", f.Name)
@@ -228,7 +237,7 @@ func RegisterModel(s Schema, prototype any) (*Model, error) {
 			} else if supportedRelationType(meta.Type) && idOnlyType(f.Type) {
 				mf.idOnly = true
 				mf.many = f.Type.Kind() == reflect.Slice
-			} else if f.Type != reflect.TypeFor[json.RawMessage]() && f.Type != reflect.TypeFor[*json.RawMessage]() && f.Type != reflect.TypeFor[string]() {
+			} else if f.Type != reflect.TypeFor[json.RawMessage]() && f.Type != reflect.TypeFor[*json.RawMessage]() && f.Type != reflect.TypeFor[string]() && !(meta.Type == "fieldtype_input" && f.Type == reflect.TypeFor[*string]()) {
 				return nil, fmt.Errorf("schema: field %s must use json.RawMessage, *json.RawMessage, string, or a supported related struct", f.Name)
 			}
 			mf.id = id
@@ -270,6 +279,10 @@ func choiceType(t reflect.Type) bool {
 
 func timeFieldType(t reflect.Type) bool {
 	return t == reflect.TypeFor[time.Time]() || t == reflect.TypeFor[*time.Time]()
+}
+
+func numericFieldType(t reflect.Type) bool {
+	return t == reflect.TypeFor[int64]() || t == reflect.TypeFor[*int64]() || t == reflect.TypeFor[float64]() || t == reflect.TypeFor[*float64]()
 }
 
 func dateFieldType(t string) bool {
@@ -342,7 +355,11 @@ func (m *Model) decodeBase(row map[string]json.RawMessage, dst any) error {
 			continue
 		}
 		field := v.Field(f.index)
-		if f.dateTime {
+		if f.numeric {
+			if err := decodeNumeric(data, field); err != nil {
+				return fmt.Errorf("schema: entity %d field %d: incompatible numeric value", m.EntityID, f.id)
+			}
+		} else if f.dateTime {
 			parsed, present, err := parseDateTime(data)
 			if err != nil {
 				return fmt.Errorf("schema: field %s date/time: %w", relationKey(f), err)
@@ -369,6 +386,16 @@ func (m *Model) decodeBase(row map[string]json.RawMessage, dst any) error {
 				return fmt.Errorf("schema: decode id: %w", err)
 			}
 			field.SetInt(id)
+		} else if f.id > 0 && field.Type() == reflect.TypeFor[*string]() {
+			if bytes.Equal(data, []byte("null")) {
+				field.SetZero()
+			} else {
+				var value string
+				if len(data) == 0 || data[0] != '"' || json.Unmarshal(data, &value) != nil {
+					return fmt.Errorf("schema: entity %d field %d requires a JSON string or null", m.EntityID, f.id)
+				}
+				field.Set(reflect.ValueOf(&value))
+			}
 		} else if field.Kind() == reflect.String {
 			if bytes.Equal(data, []byte("null")) {
 				return fmt.Errorf("schema: field %s is null; use json.RawMessage to preserve null", v.Type().Field(f.index).Name)
@@ -595,6 +622,55 @@ func parseDateTime(raw json.RawMessage) (time.Time, bool, error) {
 	return time.Time{}, false, fmt.Errorf("unsupported date/time format")
 }
 
+func decodeNumeric(raw json.RawMessage, dst reflect.Value) error {
+	if dst.Kind() == reflect.Pointer {
+		dst.SetZero()
+	}
+	if bytes.Equal(raw, []byte("null")) {
+		if dst.Kind() == reflect.Pointer {
+			return nil
+		}
+		return fmt.Errorf("null numeric value")
+	}
+	var value string
+	if len(raw) > 0 && raw[0] == '"' {
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return err
+		}
+	} else {
+		value = string(raw)
+	}
+	if value == "" {
+		if dst.Kind() == reflect.Pointer {
+			return nil
+		}
+		return fmt.Errorf("empty numeric value")
+	}
+	if !decimalValue.MatchString(value) {
+		return fmt.Errorf("unsupported numeric format")
+	}
+	if dst.Kind() == reflect.Pointer {
+		dst.Set(reflect.New(dst.Type().Elem()))
+		dst = dst.Elem()
+	}
+	if dst.Kind() == reflect.Int64 {
+		rational, ok := new(big.Rat).SetString(value)
+		if !ok || !rational.IsInt() || !rational.Num().IsInt64() {
+			return fmt.Errorf("non-integral numeric value")
+		}
+		dst.SetInt(rational.Num().Int64())
+		return nil
+	}
+	parsed, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsInf(parsed, 0) || math.IsNaN(parsed) {
+		return fmt.Errorf("invalid floating-point value")
+	}
+	dst.SetFloat(parsed)
+	return nil
+}
+
+var decimalValue = regexp.MustCompile(`^[+-]?[0-9]+(?:\.[0-9]+)?$`)
+
 // EncodeWrite returns form values for insert/update. Only JSON strings bound
 // to fieldtype_input are encoded. Missing and nil pointer fields are omitted;
 // JSON null, system fields, unknown keys and other field types are rejected.
@@ -648,6 +724,18 @@ func (m *Model) EncodeWrite(s Schema, src any) (map[string]any, error) {
 		field := v.Field(f.index)
 		if field.Kind() == reflect.String {
 			return nil, fmt.Errorf("schema: field %d string binding is read-only; use json.RawMessage for writes", f.id)
+		}
+		if f.numeric && !field.IsZero() {
+			return nil, fmt.Errorf("schema: field %d numeric binding is read-only; use json.RawMessage for writes", f.id)
+		}
+		if f.numeric {
+			continue
+		}
+		if field.Type() == reflect.TypeFor[*string]() {
+			if !field.IsNil() {
+				return nil, fmt.Errorf("schema: field %d string binding is read-only; use json.RawMessage for writes", f.id)
+			}
+			continue
 		}
 		if field.Kind() == reflect.Pointer {
 			if field.IsNil() {

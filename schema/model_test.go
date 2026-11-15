@@ -7,6 +7,7 @@ import (
 	"github.com/spanditime/rukovoditel-go/api"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -22,6 +23,94 @@ type taskModel struct {
 
 func testModelSchema() Schema {
 	return Schema{Entity: EntityMetadata{ID: 39}, Fields: map[int64]FieldMetadata{418: {ID: 418, Type: "fieldtype_input"}, 419: {ID: 419, Type: "fieldtype_dropdown"}}}
+}
+
+func TestNullableTextRead(t *testing.T) {
+	type record struct {
+		Title *string `rukovoditel:"418"`
+	}
+	m, err := RegisterModel(testModelSchema(), record{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want *string
+	}{
+		{`null`, nil},
+		{`""`, ptrString("")},
+		{`"hello"`, ptrString("hello")},
+	} {
+		var got record
+		if err := m.Decode(map[string]json.RawMessage{"418": []byte(tc.raw)}, &got); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.Title, tc.want) {
+			t.Fatalf("%s: got %v, want %v", tc.raw, got.Title, tc.want)
+		}
+	}
+	var got record
+	if err := m.Decode(map[string]json.RawMessage{"418": []byte(`42`)}, &got); err == nil || !strings.Contains(err.Error(), "entity 39 field 418") || strings.Contains(err.Error(), "42") {
+		t.Fatalf("unexpected decode error: %v", err)
+	}
+}
+
+func ptrString(s string) *string { return &s }
+
+func TestNumericReadFixtures(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/numeric_1_3_7.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []map[string]json.RawMessage
+	if err := json.Unmarshal(fixture, &rows); err != nil {
+		t.Fatal(err)
+	}
+	s := Schema{Entity: EntityMetadata{ID: 1}, Fields: map[int64]FieldMetadata{221: {ID: 221, Type: "fieldtype_input_numeric"}}}
+	type decimal struct {
+		Value *float64 `rukovoditel:"221"`
+	}
+	type integer struct {
+		Value *int64 `rukovoditel:"221"`
+	}
+	fm, err := RegisterModel(s, decimal{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	im, err := RegisterModel(s, integer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, row := range rows {
+		var f decimal
+		var n integer
+		if err := fm.Decode(row, &f); err != nil {
+			t.Fatal(err)
+		}
+		if err := im.Decode(row, &n); err != nil {
+			t.Fatal(err)
+		}
+		if i == 2 {
+			if f.Value != nil || n.Value != nil {
+				t.Fatalf("empty values: %#v %#v", f, n)
+			}
+		} else if f.Value == nil || n.Value == nil || *f.Value != float64(i) || *n.Value != int64(i) {
+			t.Fatalf("row %d: %#v %#v", i, f, n)
+		}
+	}
+	for _, raw := range []string{`"1,25"`, `"12 kg"`, `"1.5"`, `true`} {
+		var n integer
+		err := im.Decode(map[string]json.RawMessage{"221": []byte(raw)}, &n)
+		if err == nil || !strings.Contains(err.Error(), "entity 1 field 221") || strings.Contains(err.Error(), raw) {
+			t.Fatalf("bad int error for %s: %v", raw, err)
+		}
+	}
+	for _, raw := range []string{`"1,25"`, `"12 kg"`, `true`} {
+		var f decimal
+		if err := fm.Decode(map[string]json.RawMessage{"221": []byte(raw)}, &f); err == nil || !strings.Contains(err.Error(), "entity 1 field 221") {
+			t.Fatalf("bad float error for %s: %v", raw, err)
+		}
+	}
 }
 
 func TestModelRoundTripAndUnknown(t *testing.T) {
