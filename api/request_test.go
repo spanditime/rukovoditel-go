@@ -58,6 +58,29 @@ func TestDoFormRequest(t *testing.T) {
 	}
 }
 
+func TestDoPreservesEndpointQuery(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Query().Get("demo_id") != "5051" {
+			t.Errorf("method=%s query=%v", r.Method, r.URL.Query())
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		if r.PostForm.Get("action") != "get_entities" || r.PostForm.Get("key") != "secret-key" || r.URL.Query().Has("key") {
+			t.Errorf("request parameters were misplaced")
+		}
+		io.WriteString(w, `{"status":"success","data":[]}`)
+	}))
+	defer server.Close()
+	client, err := NewClient(testConfig(server.URL + "/api/rest.php?demo_id=5051"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Do(context.Background(), Request{Action: "get_entities"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDoErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -110,7 +133,7 @@ func TestDoContextAndTransportError(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = client.Do(context.Background(), Request{Action: "select"})
-	if !errors.Is(err, cause) || strings.Contains(err.Error(), "secret-key") {
+	if !errors.Is(err, cause) || !errors.Is(err, ErrResourceUnavailable) || strings.Contains(err.Error(), "secret-key") {
 		t.Fatalf("transport error = %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -123,8 +146,106 @@ func TestDoContextAndTransportError(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = client.Do(ctx, Request{Action: "select"})
-	if !errors.Is(err, context.Canceled) {
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrResourceUnavailable) {
 		t.Fatalf("context error = %v", err)
+	}
+}
+
+func TestDoHTTPErrorClassification(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		want error
+	}{
+		{http.StatusUnauthorized, ErrUnauthorized},
+		{http.StatusForbidden, ErrForbidden},
+		{http.StatusNotFound, ErrResourceUnavailable},
+		{http.StatusGone, ErrResourceUnavailable},
+		{http.StatusInternalServerError, nil},
+	} {
+		t.Run(strconv.Itoa(tc.code), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.code)
+				io.WriteString(w, "private response")
+			}))
+			defer server.Close()
+			client, err := NewClient(testConfig(server.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.Do(context.Background(), Request{Action: "select"})
+			var httpErr *HTTPError
+			if !errors.As(err, &httpErr) || httpErr.StatusCode != tc.code || string(httpErr.Body) != "private response" {
+				t.Fatalf("error = %v", err)
+			}
+			for _, category := range []error{ErrUnauthorized, ErrForbidden, ErrResourceUnavailable} {
+				if errors.Is(err, category) != (category == tc.want) {
+					t.Errorf("category %v: error = %v", category, err)
+				}
+			}
+		})
+	}
+}
+
+func TestDoAccessDeniedCode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		body string
+		want bool
+	}{
+		{"api denial", 200, `{"status":"error","error_code":"access_denied","error_message":"Access denied"}`, true},
+		{"http denial", 500, `{"status":"error","error_code":"access_denied","error_message":"Access denied"}`, true},
+		{"wrong password", 500, `{"status":"error","error_code":"login_fail","error_message":"private"}`, false},
+		{"other code", 200, `{"status":"error","error_code":"other"}`, false},
+		{"numeric code", 500, `{"status":"error","error_code":500}`, false},
+		{"message only", 200, `{"status":"error","error_message":"Access denied"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.code)
+				io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			client, err := NewClient(testConfig(server.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.Do(context.Background(), Request{Action: "get_entities"})
+			if errors.Is(err, ErrAccessDenied) != tc.want {
+				t.Fatalf("error = %v", err)
+			}
+			if tc.code == 200 {
+				var apiErr *APIError
+				if !errors.As(err, &apiErr) || string(apiErr.Body) != tc.body {
+					t.Fatalf("API error = %v", err)
+				}
+			} else {
+				var httpErr *HTTPError
+				if !errors.As(err, &httpErr) || string(httpErr.Body) != tc.body {
+					t.Fatalf("HTTP error = %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestDoLoginFailedCode(t *testing.T) {
+	for _, code := range []int{200, 500} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(code)
+				io.WriteString(w, `{"status":"error","error_code":"login_fail","error_message":"private"}`)
+			}))
+			defer server.Close()
+			client, err := NewClient(testConfig(server.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.Do(context.Background(), Request{Action: "get_entities"})
+			if !errors.Is(err, ErrLoginFailed) || errors.Is(err, ErrAccessDenied) || strings.Contains(err.Error(), "private") {
+				t.Fatalf("error = %v", err)
+			}
+		})
 	}
 }
 

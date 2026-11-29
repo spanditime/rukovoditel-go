@@ -22,6 +22,74 @@ probe и открытые вопросы. Справочник REST-формат
 известную исходную запись и границы вывода. Сетевые сценарии запускаются
 только через явный opt-in из [examples/probe](../examples/probe/README.md).
 
+Для итерации 16 выполнен read-only probe с настроенным пользователем
+без доступа, неверным паролем и неверным API key. Ниже сохранены
+HTTP-коды, `Content-Type` и только форма JSON-ответа без credentials.
+Классификация использует лишь подтверждённые строковые `error_code`;
+по `error_message` категория не выводится.
+
+### Итерация 16: попытка auth-probe на новом demo URL (2026-11-29)
+
+Версия сервера не подтверждена. Использован endpoint из окружения с
+путём `/demo/3.7/api/rest.php` и параметром `demo_id` (значение удалено).
+Четыре form POST-запроса — `select` сущности 39 и `get_entities` с
+настроенными credentials, `select` с неверным паролем, `select` с
+неверным API key — вернули одинаково: HTTP 200, `Content-Type:
+text/html; charset=UTF-8`, 34 байта, тело `There is no personal demo
+version.`. GET к тому же endpoint вернул тот же текст. Это сообщение
+поступило до обработки REST-запроса; форму ошибки авторизации API и
+поведение пользователя без доступа установить не удалось. Нужен
+действующий demo endpoint, после чего probe следует повторить.
+
+### Итерация 16: доступ к demo ID 5051 (2026-11-29)
+
+Разработчик сообщил результат GET-запроса к
+`/demo/3.7/api/rest.php?demo_id=<удалено>` с `action=get_entities` и
+credentials пользователя без доступа: JSON
+`{"status":"error","error_code":"access_denied","error_message":"Access denied"}`.
+HTTP-код и `Content-Type` этого запроса не сообщены. Значение API key
+не сохранялось. Это наблюдение подтверждает только данную форму отказа
+для GET на demo 3.7; не доказывает, что любой неверный пароль или запрет
+к сущности получает тот же код.
+
+Отдельный form POST probe клиента к тому же demo ID с credentials из
+текущего окружения, неверным паролем и неверным API key (действия
+`select` и `get_entities`) во всех четырёх случаях вернул HTTP 500,
+`Content-Type: text/html; charset=UTF-8`, JSON-объект размером 70 байт
+с `status="error"`, числовым `error_code=500` и строковым
+`error_message` (значение удалено). Эти credentials могли относиться к
+предыдущему demo ID; причина HTTP 500 не установлена. Клиент не
+классифицирует числовой код 500 как отказ в доступе.
+
+Проверка URL показала, что `RUKOVODITEL_ENDPOINT` в текущем окружении
+всё ещё содержит `demo_id=5022`. Для probe выше ID явно заменялся на
+5051; клиент сохраняет query endpoint без изменений. GET
+`get_entities` к demo ID 5051 с credentials из этого окружения тоже
+вернул HTTP 500, JSON с `status="error"` и числовым `error_code=500`.
+Таким образом, различие между GET и POST не объясняет наблюдение;
+credentials из окружения и предоставленные разработчиком для demo ID
+5051 пока не подтверждены как одна и та же пара.
+
+### Итерация 16: повторный POST probe после обновления direnv (2026-11-29)
+
+Окружение теперь указывает на `/demo/3.7/api/rest.php?demo_id=<удалено>`;
+ID совпадает с demo ID 5051, проверенным разработчиком. Form POST с
+`action=select`, `entity_id=39`, `rows_per_page=1` и с
+`action=get_entities` дал в обоих случаях HTTP 500,
+`Content-Type: text/html; charset=UTF-8`, JSON-объект 79 байт:
+`status="error"`, `error_code="access_denied"`, строковое
+`error_message` (значение удалено). С неверным паролем `select` вернул
+HTTP 500, JSON-объект 101 байт с `error_code="login_fail"`; с неверным
+API key — HTTP 500, JSON-объект 70 байт с числовым `error_code=500`.
+Все запросы были read-only, значения credentials не сохранялись.
+
+Повтор через `api.Client.Do` с `get_entities` подтвердил, что
+`errors.Is(err, ErrAccessDenied)` верен только для настроенной пары,
+`ErrLoginFailed` — только для неверного пароля, а неверный ключ остался
+неклассифицированным `HTTPError` с HTTP 500. Наблюдение относится к
+этому demo 3.7 и данным credentials; другие версии и причины запрета
+не проверены.
+
 ## Ручной probe: тестовый сервер Rukovoditel 3.7
 
 Версия 3.7 сообщена владельцем тестового сервера. Проверка выполнена

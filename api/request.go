@@ -130,7 +130,8 @@ func (c *Client) do(ctx context.Context, req Request) (Response, error) {
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return Response{}, c.safeError("send request", err)
+		return Response{}, &safeCause{op: "send request", cause: err,
+			unavailable: !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)}
 	}
 	defer httpResp.Body.Close()
 

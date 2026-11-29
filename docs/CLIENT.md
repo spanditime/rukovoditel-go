@@ -28,6 +28,19 @@ JSON всеми actions не подтверждена. `Client.Do` оставл�
 передать дополнительные параметры без объявления их типизированным
 контрактом. Ошибки HTTP и API доступны как `api.HTTPError` и
 `api.APIError`; их сырые тела могут содержать данные сервера.
+Для HTTP 401, 403, 404/410 доступны соответственно
+`errors.Is(err, api.ErrUnauthorized)`, `api.ErrForbidden` и
+`api.ErrResourceUnavailable`. Ошибка соединения также соответствует
+`ErrResourceUnavailable`; исходную сетевую причину можно получить через
+`errors.As`/`errors.Is`. Отмена и истечение срока context сохраняют свои
+причины. Если JSON-ответ содержит `status="error"` и строковый
+`error_code="access_denied"`, `errors.Is(err, api.ErrAccessDenied)`
+работает для `APIError` и `HTTPError`. Сырые ответы остаются доступны
+через соответствующий тип ошибки. Проверка сообщения `error_message`
+для классификации не используется. Код `error_code="login_fail"`
+распознаётся через `errors.Is(err, api.ErrLoginFailed)`; неверный API key
+на проверенном сервере возвращал числовой код 500 и остаётся только
+`HTTPError`.
 
 `api.SelectParams.Page` передаёт положительный номер страницы как `page`.
 Он проверен для первых трёх страниц на тестовом сервере 3.7. Используйте
